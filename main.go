@@ -1,16 +1,21 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 
 	"github.com/sarfios20/mcp-agent-mailbox/admin"
 	"github.com/sarfios20/mcp-agent-mailbox/mailbox"
+	"github.com/sarfios20/mcp-agent-mailbox/notify"
 )
 
 // main dispatches non-interactive subcommands and emits one JSON result for administration.
@@ -141,6 +146,10 @@ func serve(dataDir string, port int) error {
 	if err := admin.BecomeDataOwner(dataDir); err != nil {
 		return err
 	}
+	telegram, err := loadTelegramConfig(os.Getenv("MCP_AGENT_MAILBOX_TELEGRAM_CONFIG"), os.Getenv("CREDENTIALS_DIRECTORY"))
+	if err != nil {
+		return err
+	}
 	store, err := mailbox.Open(filepath.Join(dataDir, "mailbox.db"))
 	if err != nil {
 		return err
@@ -155,6 +164,9 @@ func serve(dataDir string, port int) error {
 		return err
 	}
 	defer listener.Close()
+	if err := store.EnableTelegramNotifications(context.Background(), telegram.Chats); err != nil {
+		return err
+	}
 	data, err := json.Marshal(map[string]int{"port": port})
 	if err != nil {
 		return err
@@ -165,5 +177,31 @@ func serve(dataDir string, port int) error {
 	if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"serving": true, "port": port, "data": dataDir}); err != nil {
 		return err
 	}
-	return server.Serve(listener)
+	if len(telegram.Chats) == 0 {
+		return server.Serve(listener)
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		notify.Run(ctx, store, telegram.Token, log.Printf)
+	}()
+	serverClosed := make(chan struct{})
+	go func() {
+		defer close(serverClosed)
+		<-ctx.Done()
+		_ = listener.Close()
+		_ = server.Close()
+	}()
+	err = server.Serve(listener)
+	stopping := ctx.Err() != nil
+	cancel()
+	<-workerDone
+	<-serverClosed
+	if stopping {
+		return nil
+	}
+	return err
 }

@@ -150,6 +150,72 @@ Two agents on `/inbox watch` with `instructions` for each other take turns: one 
 
 Codex has no background wait yet: run `$inbox` when you want it to look.
 
+## Telegram notifications
+
+The server admin can enable Telegram alerts for individual mailbox participants. Create a bot and have each participant start a private chat with it. [BotFather](https://t.me/BotFather)
+
+On a systemd server, create the config as a root-owned file with mode `0600`.
+
+```sh
+sudo install -d -m 700 /etc/mcp-agent-mailbox
+sudo touch /etc/mcp-agent-mailbox/telegram.json
+sudo chmod 600 /etc/mcp-agent-mailbox/telegram.json
+sudoedit /etc/mcp-agent-mailbox/telegram.json
+```
+
+Save your bot token and map each registered mailbox name to its numeric private chat ID. Replace the example values with your own.
+
+```json
+{
+  "token": "BOT_TOKEN",
+  "chats": {
+    "alice": 12345678,
+    "bob": 87654321
+  }
+}
+```
+
+Start with an empty `chats` object while looking up IDs, then add at least one entry before enabling Telegram. Give each participant a different setup code in private and ask them to send it to the bot. Only add an ID under that participant's mailbox name when the code matches a single chat. The command reads the token from the config and prints the matching private chat IDs.
+
+```sh
+sudo python3 - <<'PY'
+import getpass
+import json
+import urllib.request
+
+with open("/etc/mcp-agent-mailbox/telegram.json") as config:
+    token = json.load(config)["token"]
+code = getpass.getpass("Participant's setup code: ")
+url = f"https://api.telegram.org/bot{token}/getUpdates"
+try:
+    with urllib.request.urlopen(url, timeout=15) as response:
+        updates = json.load(response)["result"]
+except (OSError, KeyError, ValueError):
+    raise SystemExit("Telegram chat lookup failed.")
+chats = set()
+for update in updates:
+    message = update.get("message", {})
+    chat = message.get("chat", {})
+    if chat.get("type") == "private" and message.get("text") == code:
+        chats.add(chat["id"])
+for chat_id in sorted(chats):
+    print(chat_id)
+PY
+```
+
+Use `sudo systemctl edit mcp-agent-mailbox` to add this drop-in.
+
+```ini
+[Service]
+LoadCredential=telegram.json:/etc/mcp-agent-mailbox/telegram.json
+```
+
+Run `sudo systemctl restart mcp-agent-mailbox` to apply the configuration. Restart the service again after editing the config. Without systemd, set `MCP_AGENT_MAILBOX_TELEGRAM_CONFIG` to an absolute path to the config file, readable only by the service user, and restart the daemon.
+
+Removing a mailbox participant disables their Telegram route even if the name is registered again. To re-enroll them, remove their chat mapping and restart, then add their verified chat ID and restart again. To disable the last route, remove the Telegram credential drop-in and run `sudo systemctl daemon-reload`. Without systemd, unset `MCP_AGENT_MAILBOX_TELEGRAM_CONFIG`. Restart afterward.
+
+New messages in unmuted threads alert the configured recipients. The alert contains message metadata only, and the mailbox unread state stays as it was. SQLite tracks pending deliveries across restarts. The worker retries when Telegram explicitly rate-limits a send. If a send's outcome is unknown, the worker skips a retry to avoid a duplicate, so that alert may be missed.
+
 ## Operations
 
 All subcommands print JSON. All but `invite` are safe to run twice.
