@@ -20,9 +20,10 @@ const timeLayout = "2006-01-02T15:04:05.000000000Z07:00"
 
 // Store is a SQLite-backed mailbox with persisted participants.
 type Store struct {
-	db       *sql.DB
-	notifyMu sync.Mutex
-	notify   chan struct{}
+	db              *sql.DB
+	notifyMu        sync.Mutex
+	notify          chan struct{}
+	telegramEnabled bool
 }
 
 // Message is one message in a thread.
@@ -111,7 +112,7 @@ CREATE TABLE IF NOT EXISTS receipts (
     read_at TEXT NULL,
     PRIMARY KEY (message_id, participant)
 );`
-	if _, err := db.Exec(schema); err != nil {
+	if _, err := db.Exec(schema + telegramSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("create schema in database %q: %w", path, err)
 	}
@@ -341,7 +342,7 @@ func (s *Store) Send(me string, to []string, subject, text string) (threadID int
 			return 0, fmt.Errorf("add participant %q to thread %d: %w", name, threadID, err)
 		}
 	}
-	if _, err = insertMessage(tx, me, threadID, text, now); err != nil {
+	if _, err = s.insertMessage(tx, me, threadID, text, now); err != nil {
 		return 0, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -372,7 +373,7 @@ func (s *Store) Reply(me string, threadID int64, text string) (messageID int64, 
 	if err := requireMember(me, threadID, members); err != nil {
 		return 0, err
 	}
-	messageID, err = insertMessage(tx, me, threadID, text, time.Now().UTC().Format(timeLayout))
+	messageID, err = s.insertMessage(tx, me, threadID, text, time.Now().UTC().Format(timeLayout))
 	if err != nil {
 		return 0, err
 	}
@@ -504,8 +505,8 @@ func (s *Store) AddToThread(me string, threadID int64, names []string) ([]string
 	return members, nil
 }
 
-// insertMessage inserts a message and its recipients' receipts in the caller's transaction.
-func insertMessage(tx *sql.Tx, me string, threadID int64, text, now string) (int64, error) {
+// insertMessage inserts a message, its receipts and any Telegram notifications in the caller's transaction.
+func (s *Store) insertMessage(tx *sql.Tx, me string, threadID int64, text, now string) (int64, error) {
 	result, err := tx.Exec("INSERT INTO messages(thread_id, sender, content, created_at) VALUES (?, ?, ?, ?)", threadID, me, text, now)
 	if err != nil {
 		return 0, fmt.Errorf("create message in thread %d from %q: %w", threadID, me, err)
@@ -517,6 +518,11 @@ func insertMessage(tx *sql.Tx, me string, threadID int64, text, now string) (int
 	if _, err := tx.Exec(`INSERT INTO receipts(message_id, participant)
 SELECT ?, participant FROM thread_members WHERE thread_id = ? AND participant != ?`, messageID, threadID, me); err != nil {
 		return 0, fmt.Errorf("create receipts for message %d from %q: %w", messageID, me, err)
+	}
+	if s.telegramEnabled {
+		if err := s.enqueueTelegramNotifications(tx, messageID, threadID, now); err != nil {
+			return 0, err
+		}
 	}
 	return messageID, nil
 }
